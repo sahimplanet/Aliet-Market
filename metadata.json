@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Market",
+  "description": "Multi-merchant e-commerce storefront and shop studio for independent sellers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

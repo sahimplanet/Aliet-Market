@@ -1,0 +1,305 @@
+import { useState, type FormEvent } from 'react';
+import { X, AlertCircle, Lock } from 'lucide-react';
+import {
+  loginWithEmail,
+  registerWithEmail,
+  triggerOAuthProvider,
+} from '../lib/api.ts';
+import type { UserProfile } from '../types.ts';
+
+interface AuthModalProps {
+  isOpen: boolean;
+  supabaseConfigured: boolean;
+  onClose: () => void;
+  onSuccess: (user: UserProfile) => void;
+}
+
+const AVATAR_EMOJIS = ['🛍️', '🧑‍💼', '🎨', '🌿', '🏺', '⚡', '🧵', '📚'];
+
+export function AuthModal({
+  isOpen,
+  supabaseConfigured,
+  onClose,
+  onSuccess,
+}: AuthModalProps) {
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [avatarEmoji, setAvatarEmoji] = useState('🛍️');
+  const [error, setError] = useState('');
+  const [providerMessage, setProviderMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  if (!isOpen) return null;
+
+  const handleEmailSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setProviderMessage('');
+    setLoading(true);
+    try {
+      if (mode === 'signin') {
+        const res = await loginWithEmail(email, password);
+        onSuccess(res.user);
+      } else {
+        const res = await registerWithEmail({
+          email,
+          password,
+          displayName,
+          avatarEmoji,
+        });
+        onSuccess(res.user);
+      }
+      setEmail('');
+      setPassword('');
+      setDisplayName('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleProvider = async (provider: 'google' | 'microsoft') => {
+    setError('');
+    setProviderMessage('');
+    try {
+      await triggerOAuthProvider(provider);
+    } catch (err) {
+      setProviderMessage(
+        err instanceof Error
+          ? err.message
+          : 'This sign-in provider is not enabled yet.',
+      );
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="auth-modal-title"
+    >
+      <div className="w-full max-w-md bg-white border border-[#E3DFD7] rounded-xl shadow-lg overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-[#E3DFD7] bg-[#FAF9F6]">
+          <div>
+            <h2 id="auth-modal-title" className="font-display text-xl font-semibold text-[#18181B]">
+              {mode === 'signin' ? 'Sign in to Aliet Mart' : 'Create your account'}
+            </h2>
+            <p className="text-xs text-[#52525B] mt-0.5">
+              Supabase Authentication Providers · Email &amp; Password
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close sign in dialog"
+            className="p-2 text-[#52525B] hover:text-[#18181B] rounded-lg hover:bg-[#EFECE6] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-5">
+          {/* Segmented Switch */}
+          <div className="grid grid-cols-2 gap-1 p-1 bg-[#EFECE6] rounded-lg">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('signin');
+                setError('');
+                setProviderMessage('');
+              }}
+              className={`py-2 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                mode === 'signin'
+                  ? 'bg-white text-[#18181B] shadow-xs'
+                  : 'text-[#52525B] hover:text-[#18181B]'
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('signup');
+                setError('');
+                setProviderMessage('');
+              }}
+              className={`py-2 text-sm font-medium rounded-md transition-colors cursor-pointer ${
+                mode === 'signup'
+                  ? 'bg-white text-[#18181B] shadow-xs'
+                  : 'text-[#52525B] hover:text-[#18181B]'
+              }`}
+            >
+              Sign Up
+            </button>
+          </div>
+
+          {/* OAuth Providers (Google & Microsoft via Supabase) */}
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => handleProvider('google')}
+              className="w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-medium text-[#18181B] bg-white border border-[#E3DFD7] rounded-lg hover:bg-[#FAF9F6] transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                />
+              </svg>
+              <span>Continue with Google</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleProvider('microsoft')}
+              className="w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-medium text-[#18181B] bg-white border border-[#E3DFD7] rounded-lg hover:bg-[#FAF9F6] transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 21 21" aria-hidden="true">
+                <rect x="1" y="1" width="9" height="9" fill="#F25022" />
+                <rect x="11" y="1" width="9" height="9" fill="#7FBA00" />
+                <rect x="1" y="11" width="9" height="9" fill="#00A4EF" />
+                <rect x="11" y="11" width="9" height="9" fill="#FFB900" />
+              </svg>
+              <span>Continue with Microsoft</span>
+            </button>
+
+            {!supabaseConfigured && !providerMessage && (
+              <p className="text-xs text-[#71717A] flex items-center gap-1.5 pt-0.5">
+                <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Google &amp; Microsoft via Supabase are paused until configured.</span>
+              </p>
+            )}
+          </div>
+
+          {providerMessage && (
+            <div
+              role="status"
+              className="p-3 bg-[#FEF3C7] border border-[#F59E0B]/40 rounded-lg text-xs text-[#92400E] flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{providerMessage}</span>
+            </div>
+          )}
+
+          <div className="relative flex items-center">
+            <div className="flex-grow border-t border-[#E3DFD7]" />
+            <span className="px-3 text-xs text-[#71717A] bg-white">or with email &amp; password</span>
+            <div className="flex-grow border-t border-[#E3DFD7]" />
+          </div>
+
+          <form onSubmit={handleEmailSubmit} className="space-y-4">
+            {mode === 'signup' && (
+              <>
+                <div>
+                  <label htmlFor="auth-display-name" className="block text-sm font-medium text-[#18181B] mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    id="auth-display-name"
+                    type="text"
+                    required
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="Alex Mercer"
+                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D4CFC4] rounded-lg focus:outline-none focus:border-[#14532D]"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-sm font-medium text-[#18181B] mb-1.5">
+                    Choose Emoji Avatar
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {AVATAR_EMOJIS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => setAvatarEmoji(emoji)}
+                        aria-label={`Select ${emoji} avatar`}
+                        className={`w-10 h-10 text-lg flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                          avatarEmoji === emoji
+                            ? 'bg-[#14532D] border-[#14532D]'
+                            : 'bg-[#FAF9F6] border-[#E3DFD7] hover:bg-[#EFECE6]'
+                        }`}
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div>
+              <label htmlFor="auth-email" className="block text-sm font-medium text-[#18181B] mb-1">
+                Email Address
+              </label>
+              <input
+                id="auth-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D4CFC4] rounded-lg focus:outline-none focus:border-[#14532D]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="auth-password" className="block text-sm font-medium text-[#18181B] mb-1">
+                Password
+              </label>
+              <input
+                id="auth-password"
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D4CFC4] rounded-lg focus:outline-none focus:border-[#14532D]"
+              />
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="p-3 bg-[#FEE2E2] border border-[#DC2626]/30 rounded-lg text-xs text-[#991B1B] flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-2.5 px-4 text-sm font-medium text-white bg-[#14532D] rounded-lg hover:bg-[#0F3F22] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {loading
+                ? 'Please wait...'
+                : mode === 'signin'
+                  ? 'Sign In with Email'
+                  : 'Create Account'}
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
