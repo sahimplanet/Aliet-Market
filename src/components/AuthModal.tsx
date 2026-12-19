@@ -1,6 +1,9 @@
-import { useState, type FormEvent } from 'react';
-import { X, AlertCircle, Lock } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { X, AlertCircle } from 'lucide-react';
 import {
+  fetchGithubAuthUrl,
+  fetchMetaAuthUrl,
+  fetchSession,
   loginWithEmail,
   registerWithEmail,
   triggerOAuthProvider,
@@ -10,6 +13,8 @@ import type { UserProfile } from '../types.ts';
 interface AuthModalProps {
   isOpen: boolean;
   supabaseConfigured: boolean;
+  metaConfigured: boolean;
+  githubConfigured: boolean;
   onClose: () => void;
   onSuccess: (user: UserProfile) => void;
 }
@@ -19,6 +24,8 @@ const AVATAR_EMOJIS = ['🛍️', '🧑‍💼', '🎨', '🌿', '🏺', '⚡', 
 export function AuthModal({
   isOpen,
   supabaseConfigured,
+  metaConfigured,
+  githubConfigured,
   onClose,
   onSuccess,
 }: AuthModalProps) {
@@ -30,6 +37,58 @@ export function AuthModal({
   const [error, setError] = useState('');
   const [providerMessage, setProviderMessage] = useState('');
   const [loading, setLoading] = useState(false);
+  const [connectingProvider, setConnectingProvider] = useState<'meta' | 'github' | null>(null);
+
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopPolling();
+        popupRef.current = null;
+        setConnectingProvider(null);
+        setProviderMessage('');
+        setError('');
+        void fetchSession()
+          .then((session) => {
+            if (session.user) {
+              onSuccess(session.user);
+            } else {
+              setProviderMessage('Sign-in completed, please refresh if your account does not appear.');
+            }
+          })
+          .catch(() => {
+            setError('Could not load your signed-in session. Please try again.');
+          });
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPolling();
+        popupRef.current = null;
+        setConnectingProvider(null);
+        setProviderMessage(
+          typeof event.data?.error === 'string' && event.data.error
+            ? event.data.error
+            : 'Sign-in could not be completed.',
+        );
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPolling();
+    };
+  }, [onSuccess]);
 
   if (!isOpen) return null;
 
@@ -61,16 +120,67 @@ export function AuthModal({
     }
   };
 
-  const handleProvider = async (provider: 'google' | 'microsoft') => {
+  const startPopupOAuth = async (provider: 'meta' | 'github') => {
+    const label = provider === 'meta' ? 'Meta' : 'GitHub';
+    setConnectingProvider(provider);
+    try {
+      const data = provider === 'meta' ? await fetchMetaAuthUrl() : await fetchGithubAuthUrl();
+      if (!data.enabled || !data.url) {
+        setConnectingProvider(null);
+        setProviderMessage(
+          data.message || `${label} sign-in is currently unavailable. Please try another sign-in option.`,
+        );
+        return;
+      }
+      const popup = window.open(data.url, `${provider}_oauth_popup`, 'width=600,height=700');
+      if (!popup) {
+        setConnectingProvider(null);
+        setProviderMessage(`Please allow popups in your browser to sign in with ${label}.`);
+        return;
+      }
+      popupRef.current = popup;
+      stopPolling();
+      pollTimerRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        stopPolling();
+        popupRef.current = null;
+        setConnectingProvider(null);
+        try {
+          const session = await fetchSession();
+          if (session.user) {
+            onSuccess(session.user);
+          }
+        } catch {
+          // ignore transient error when popup closes manually
+        }
+      }, 500);
+    } catch (err) {
+      setConnectingProvider(null);
+      setProviderMessage(
+        err instanceof Error ? err.message : `${label} sign-in could not be started.`,
+      );
+    }
+  };
+
+  const handleProvider = async (provider: 'google' | 'microsoft' | 'meta' | 'github') => {
     setError('');
     setProviderMessage('');
+    if (provider === 'meta' && (metaConfigured || !supabaseConfigured)) {
+      await startPopupOAuth('meta');
+      return;
+    }
+    if (provider === 'github' && (githubConfigured || !supabaseConfigured)) {
+      await startPopupOAuth('github');
+      return;
+    }
+
     try {
       await triggerOAuthProvider(provider);
     } catch (err) {
       setProviderMessage(
         err instanceof Error
           ? err.message
-          : 'This sign-in provider is not enabled yet.',
+          : 'This sign-in provider is currently unavailable.',
       );
     }
   };
@@ -179,12 +289,35 @@ export function AuthModal({
               <span>Continue with Microsoft</span>
             </button>
 
-            {!supabaseConfigured && !providerMessage && (
-              <p className="text-xs text-[#71717A] flex items-center gap-1.5 pt-0.5">
-                <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Google &amp; Microsoft via Supabase are paused until configured.</span>
-              </p>
-            )}
+            <button
+              type="button"
+              disabled={connectingProvider !== null}
+              onClick={() => handleProvider('meta')}
+              className="w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-medium text-[#18181B] bg-white border border-[#E3DFD7] rounded-lg hover:bg-[#FAF9F6] disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#0866FF"
+                  d="M24 12.073c0-6.627-5.373-12-12-12S0 5.446 0 12.073c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073Z"
+                />
+              </svg>
+              <span>{connectingProvider === 'meta' ? 'Connecting to Meta...' : 'Continue with Meta'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={connectingProvider !== null}
+              onClick={() => handleProvider('github')}
+              className="w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-medium text-[#18181B] bg-white border border-[#E3DFD7] rounded-lg hover:bg-[#FAF9F6] disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#18181B"
+                  d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"
+                />
+              </svg>
+              <span>{connectingProvider === 'github' ? 'Connecting to GitHub...' : 'Continue with GitHub'}</span>
+            </button>
           </div>
 
           {providerMessage && (

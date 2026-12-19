@@ -1,4 +1,4 @@
-export type AuthProvider = 'email' | 'google' | 'microsoft';
+export type AuthProvider = 'email' | 'google' | 'microsoft' | 'meta' | 'github';
 export type UserStatus = 'active' | 'suspended';
 export type OrderStatus = 'Confirmed' | 'Fulfilled' | 'Cancelled';
 

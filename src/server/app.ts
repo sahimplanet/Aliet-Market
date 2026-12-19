@@ -13,6 +13,13 @@ import {
   validateSafeImageUrl,
   validateShopInput,
 } from '../lib/commerce.ts';
+import {
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  getOAuthRedirectUri,
+  renderOAuthCallbackHtml,
+} from './oauthHelpers.ts';
 import type {
   AuthProvider,
   Order,
@@ -137,22 +144,64 @@ function setSessionCookie(req: Request, res: Response, token: string): void {
     `Max-Age=${Math.floor(TOKEN_TTL_MS / 1000)}`,
   ];
   if (isHttps) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    // Omit Partitioned so top-level OAuth popup callbacks and embedded iframe share the session cookie jar.
+    parts.push('SameSite=None', 'Secure');
   } else {
     parts.push('SameSite=Lax');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 function clearSessionCookie(req: Request, res: Response): void {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   const parts = [`${COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (isHttps) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    parts.push('SameSite=None', 'Secure');
   } else {
     parts.push('SameSite=Lax');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function setOAuthStateCookie(
+  req: Request,
+  res: Response,
+  nonce: string,
+  callbackPath = '/auth/callback',
+): void {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const parts = [
+    `${STATE_COOKIE_NAME}=${encodeURIComponent(nonce)}`,
+    `Path=${callbackPath}`,
+    'HttpOnly',
+    'Max-Age=600',
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearOAuthStateCookie(
+  req: Request,
+  res: Response,
+  callbackPath = '/auth/callback',
+): void {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const parts = [
+    `${STATE_COOKIE_NAME}=`,
+    `Path=${callbackPath}`,
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 interface DbUserRow {
@@ -466,16 +515,365 @@ export function createApiApp(): express.Express {
   app.use(attachAuth);
   app.use(verifyMutationCsrf);
 
-  const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
+  const supabaseUrl = process.env['VITE_SUPABASE_URL'] || '';
+  const supabaseAnonKey = process.env['VITE_SUPABASE_ANON_KEY'] || '';
   const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+
+  const metaAppId = process.env['META_APP_ID'] || '';
+  const metaAppSecret = process.env['META_APP_SECRET'] || '';
+  const metaConfigured = Boolean(metaAppId && metaAppSecret);
+
+  const githubClientId = process.env['GITHUB_CLIENT_ID'] || '';
+  const githubClientSecret = process.env['GITHUB_CLIENT_SECRET'] || '';
+  const githubConfigured = Boolean(githubClientId && githubClientSecret);
 
   // --- Auth Routes ---
   app.get('/api/auth/me', (req: AuthenticatedRequest, res: Response) => {
     res.json({
       user: req.authUser ?? null,
       supabaseConfigured,
+      metaConfigured,
+      githubConfigured,
     });
+  });
+
+  app.get('/api/auth/meta/url', (req: AuthenticatedRequest, res: Response) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(`meta-url:${ip}`, 30, 60_000)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a minute and try again.' });
+      return;
+    }
+
+    if (!metaConfigured) {
+      res.json({
+        enabled: false,
+        message: 'Meta sign-in is currently unavailable. Please try another sign-in option.',
+      });
+      return;
+    }
+
+    const { state, nonce } = createOAuthState('meta');
+    setOAuthStateCookie(req, res, nonce, '/auth/callback');
+
+    const params = new URLSearchParams({
+      client_id: metaAppId,
+      redirect_uri: getOAuthRedirectUri('/auth/callback'),
+      response_type: 'code',
+      scope: 'email,public_profile',
+      state,
+    });
+    res.json({
+      enabled: true,
+      url: `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`,
+    });
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req: Request, res: Response) => {
+    const errorParam = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const errorDesc =
+      typeof req.query['error_description'] === 'string'
+        ? req.query['error_description']
+        : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+
+    const cookies = parseCookies(req.headers.cookie);
+    const stateNonce = cookies[STATE_COOKIE_NAME];
+    clearOAuthStateCookie(req, res, '/auth/callback');
+
+    if (errorParam || !code || !consumeOAuthState(state, stateNonce, 'meta')) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            errorDesc || errorParam || 'Meta sign-in could not be verified. Please try again.',
+          ),
+        );
+      return;
+    }
+
+    if (!metaConfigured) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Meta sign-in is currently unavailable.'));
+      return;
+    }
+
+    try {
+      const tokenParams = new URLSearchParams({
+        client_id: metaAppId,
+        client_secret: metaAppSecret,
+        redirect_uri: getOAuthRedirectUri('/auth/callback'),
+        code,
+      });
+
+      const tokenResp = await fetch(
+        `https://graph.facebook.com/v21.0/oauth/access_token?${tokenParams.toString()}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+
+      const tokenData = (await tokenResp.json()) as {
+        access_token?: string;
+        error?: { message?: string };
+      };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error?.message || 'Meta token exchange failed.');
+      }
+
+      const profileParams = new URLSearchParams({
+        fields: 'id,name,email',
+        access_token: tokenData.access_token,
+      });
+      const profileResp = await fetch(
+        `https://graph.facebook.com/v21.0/me?${profileParams.toString()}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+
+      const profileData = (await profileResp.json()) as {
+        id?: string;
+        name?: string;
+        email?: string;
+        error?: { message?: string };
+      };
+      if (!profileResp.ok || !profileData.id) {
+        throw new Error(profileData.error?.message || 'Could not load Meta profile.');
+      }
+
+      const email = typeof profileData.email === 'string' ? profileData.email.trim().toLowerCase() : '';
+      if (!isValidEmailFormat(email)) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              'Meta did not provide an email address. Please allow email permission when signing in.',
+            ),
+          );
+        return;
+      }
+
+      let row = db
+        .prepare('SELECT * FROM users WHERE LOWER(email) = ?')
+        .get(email) as DbUserRow | undefined;
+
+      if (!row) {
+        const id = `user_${crypto.randomUUID()}`;
+        const now = new Date().toISOString();
+        const displayName = (profileData.name || email.split('@')[0]).trim().slice(0, 80);
+        db.prepare(
+          `INSERT INTO users (id, email, password_hash, display_name, avatar_emoji, provider, status, created_at)
+           VALUES (?, ?, ?, ?, '🛍️', 'meta', 'active', ?)`,
+        ).run(id, email, hashPassword(crypto.randomBytes(24).toString('hex')), displayName, now);
+        row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUserRow;
+      }
+
+      if (row.status === 'suspended') {
+        res
+          .status(403)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'This account has been suspended.'));
+        return;
+      }
+
+      const token = signToken(row.id);
+      setSessionCookie(req, res, token);
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch {
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Meta sign-in failed. Please try again.'));
+    }
+  });
+
+  app.get('/api/auth/github/url', (req: AuthenticatedRequest, res: Response) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(`github-url:${ip}`, 30, 60_000)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a minute and try again.' });
+      return;
+    }
+
+    if (!githubConfigured) {
+      res.json({
+        enabled: false,
+        message: 'GitHub sign-in is currently unavailable. Please try another sign-in option.',
+      });
+      return;
+    }
+
+    const { state, nonce } = createOAuthState('github');
+    setOAuthStateCookie(req, res, nonce, '/auth/github/callback');
+
+    const params = new URLSearchParams({
+      client_id: githubClientId,
+      redirect_uri: getOAuthRedirectUri('/auth/github/callback'),
+      scope: 'read:user user:email',
+      state,
+    });
+    res.json({
+      enabled: true,
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+    });
+  });
+
+  app.get(['/auth/github/callback', '/auth/github/callback/'], async (req: Request, res: Response) => {
+    const errorParam = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const errorDesc =
+      typeof req.query['error_description'] === 'string'
+        ? req.query['error_description']
+        : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+
+    const cookies = parseCookies(req.headers.cookie);
+    const stateNonce = cookies[STATE_COOKIE_NAME];
+    clearOAuthStateCookie(req, res, '/auth/github/callback');
+
+    if (errorParam || !code || !consumeOAuthState(state, stateNonce, 'github')) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            errorDesc || errorParam || 'GitHub sign-in could not be verified. Please try again.',
+          ),
+        );
+      return;
+    }
+
+    if (!githubConfigured) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'GitHub sign-in is currently unavailable.'));
+      return;
+    }
+
+    try {
+      const tokenBody = new URLSearchParams({
+        client_id: githubClientId,
+        client_secret: githubClientSecret,
+        code,
+        redirect_uri: getOAuthRedirectUri('/auth/github/callback'),
+      });
+
+      const tokenResp = await fetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: tokenBody.toString(),
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      const tokenData = (await tokenResp.json()) as {
+        access_token?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error_description || tokenData.error || 'GitHub token exchange failed.');
+      }
+
+      const ghHeaders = {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'Aliet-Mart',
+      };
+
+      const [profileResp, emailsResp] = await Promise.all([
+        fetch('https://api.github.com/user', {
+          method: 'GET',
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(10_000),
+        }),
+        fetch('https://api.github.com/user/emails', {
+          method: 'GET',
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(10_000),
+        }),
+      ]);
+
+      const profileData = (await profileResp.json()) as {
+        id?: number;
+        login?: string;
+        name?: string | null;
+      };
+      if (!profileResp.ok || !profileData.id) {
+        throw new Error('Could not load GitHub profile.');
+      }
+
+      const emailsRaw = emailsResp.ok ? await emailsResp.json() : [];
+      const emailsList = Array.isArray(emailsRaw)
+        ? (emailsRaw as Array<{ email?: string; primary?: boolean; verified?: boolean }>)
+        : [];
+      const primaryVerified = emailsList.find((e) => e.primary && e.verified && typeof e.email === 'string');
+      const anyVerified = emailsList.find((e) => e.verified && typeof e.email === 'string');
+      const chosenEmail = (primaryVerified?.email || anyVerified?.email || '').trim().toLowerCase();
+
+      if (!isValidEmailFormat(chosenEmail)) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              'GitHub did not provide a verified email address. Please verify an email in your GitHub account and try again.',
+            ),
+          );
+        return;
+      }
+
+      let row = db
+        .prepare('SELECT * FROM users WHERE LOWER(email) = ?')
+        .get(chosenEmail) as DbUserRow | undefined;
+
+      if (!row) {
+        const id = `user_${crypto.randomUUID()}`;
+        const now = new Date().toISOString();
+        const displayName = (profileData.name || profileData.login || chosenEmail.split('@')[0])
+          .trim()
+          .slice(0, 80);
+        db.prepare(
+          `INSERT INTO users (id, email, password_hash, display_name, avatar_emoji, provider, status, created_at)
+           VALUES (?, ?, ?, ?, '🧑‍💻', 'github', 'active', ?)`,
+        ).run(id, chosenEmail, hashPassword(crypto.randomBytes(24).toString('hex')), displayName, now);
+        row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUserRow;
+      }
+
+      if (row.status === 'suspended') {
+        res
+          .status(403)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'This account has been suspended.'));
+        return;
+      }
+
+      const token = signToken(row.id);
+      setSessionCookie(req, res, token);
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch {
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'GitHub sign-in failed. Please try again.'));
+    }
   });
 
   app.post('/api/auth/login', (req: AuthenticatedRequest, res: Response) => {
@@ -570,19 +968,22 @@ export function createApiApp(): express.Express {
     res.json({
       enabled: false,
       message:
-        'Google and Microsoft sign-in providers via Supabase are not enabled yet. Please sign in with Email & Password.',
+        'This sign-in provider is currently unavailable. Please try another option or sign in with Email & Password.',
     });
   });
 
   app.post('/api/auth/supabase-exchange', async (req: AuthenticatedRequest, res: Response) => {
     if (!supabaseConfigured) {
-      res.status(501).json({ error: 'Supabase credentials are not configured.' });
+      res.status(501).json({ error: 'Authentication service is currently unavailable.' });
       return;
     }
     const accessToken =
       typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
     const providerHint =
-      req.body?.provider === 'google' || req.body?.provider === 'microsoft'
+      req.body?.provider === 'google' ||
+      req.body?.provider === 'microsoft' ||
+      req.body?.provider === 'meta' ||
+      req.body?.provider === 'github'
         ? req.body.provider
         : 'email';
 

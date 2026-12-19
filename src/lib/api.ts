@@ -47,8 +47,26 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
 export async function fetchSession(): Promise<{
   user: UserProfile | null;
   supabaseConfigured: boolean;
+  metaConfigured: boolean;
+  githubConfigured: boolean;
 }> {
   return apiRequest('/api/auth/me');
+}
+
+export async function fetchMetaAuthUrl(): Promise<{
+  enabled: boolean;
+  url?: string;
+  message?: string;
+}> {
+  return apiRequest('/api/auth/meta/url');
+}
+
+export async function fetchGithubAuthUrl(): Promise<{
+  enabled: boolean;
+  url?: string;
+  message?: string;
+}> {
+  return apiRequest('/api/auth/github/url');
 }
 
 export async function loginWithEmail(
@@ -77,9 +95,18 @@ export async function registerWithEmail(payload: {
   return data;
 }
 
-export async function triggerOAuthProvider(provider: 'google' | 'microsoft'): Promise<void> {
+export async function triggerOAuthProvider(
+  provider: 'google' | 'microsoft' | 'meta' | 'github',
+): Promise<void> {
   if (supabaseClient) {
-    const supabaseProvider = provider === 'microsoft' ? 'azure' : 'google';
+    const supabaseProvider =
+      provider === 'microsoft'
+        ? 'azure'
+        : provider === 'meta'
+          ? 'facebook'
+          : provider === 'github'
+            ? 'github'
+            : 'google';
     const { error } = await supabaseClient.auth.signInWithOAuth({
       provider: supabaseProvider,
       options: { redirectTo: window.location.origin },
@@ -97,14 +124,14 @@ export async function triggerOAuthProvider(provider: 'google' | 'microsoft'): Pr
   if (!res.enabled) {
     throw new Error(
       res.message ||
-        'Google and Microsoft sign-in providers via Supabase are not enabled yet. Please sign in with Email & Password.',
+        'This sign-in provider is currently unavailable. Please sign in with Email & Password.',
     );
   }
 }
 
 export async function exchangeSupabaseSession(
   accessToken: string,
-  provider: 'google' | 'microsoft' | 'email',
+  provider: 'google' | 'microsoft' | 'meta' | 'github' | 'email',
 ): Promise<{ user: UserProfile; token: string }> {
   const data = await apiRequest<{ user: UserProfile; token: string }>(
     '/api/auth/supabase-exchange',

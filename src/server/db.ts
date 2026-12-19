@@ -3,9 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Vercel serverless functions have a read-only filesystem except /tmp.
-const isVercel = Boolean(process.env.VERCEL);
-const dataDir = isVercel
+// Serverless runtimes (Vercel, Netlify, AWS Lambda) have a read-only filesystem except /tmp.
+const isServerless = Boolean(
+  process.env.VERCEL ||
+    process.env.NETLIFY ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME,
+);
+const dataDir = isServerless
   ? path.resolve('/tmp', 'aliet-mart')
   : path.resolve(process.cwd(), 'data');
 fs.mkdirSync(dataDir, { recursive: true });

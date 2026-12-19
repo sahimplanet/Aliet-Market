@@ -22,6 +22,8 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<AppSection>('storefront');
   const [user, setUser] = useState<UserProfile | null>(null);
   const [supabaseConfigured, setSupabaseConfigured] = useState(false);
+  const [metaConfigured, setMetaConfigured] = useState(false);
+  const [githubConfigured, setGithubConfigured] = useState(false);
 
   const [shops, setShops] = useState<Shop[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -71,6 +73,8 @@ export default function App() {
         if (!active) return;
         let currentUser = sessionInfo.user;
         setSupabaseConfigured(sessionInfo.supabaseConfigured);
+        setMetaConfigured(sessionInfo.metaConfigured);
+        setGithubConfigured(sessionInfo.githubConfigured);
 
         if (!currentUser && supabaseClient) {
           const { data } = await supabaseClient.auth.getSession();
@@ -82,7 +86,11 @@ export default function App() {
                 ? 'google'
                 : rawProvider === 'azure'
                   ? 'microsoft'
-                  : 'email';
+                  : rawProvider === 'facebook'
+                    ? 'meta'
+                    : rawProvider === 'github'
+                      ? 'github'
+                      : 'email';
             const exchanged = await exchangeSupabaseSession(token, provider);
             currentUser = exchanged.user;
           }
@@ -295,6 +303,8 @@ export default function App() {
       <AuthModal
         isOpen={authOpen}
         supabaseConfigured={supabaseConfigured}
+        metaConfigured={metaConfigured}
+        githubConfigured={githubConfigured}
         onClose={() => setAuthOpen(false)}
         onSuccess={handleAuthSuccess}
       />
