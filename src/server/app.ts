@@ -972,6 +972,62 @@ export function createApiApp(): express.Express {
     });
   });
 
+  let supabaseProvidersCache: {
+    expiresAt: number;
+    providers: { google: boolean; microsoft: boolean; meta: boolean; github: boolean };
+  } | null = null;
+
+  app.get('/api/auth/supabase-providers', async (_req: Request, res: Response) => {
+    if (!supabaseConfigured) {
+      res.json({
+        configured: false,
+        providers: { google: false, microsoft: false, meta: false, github: false },
+      });
+      return;
+    }
+
+    if (supabaseProvidersCache && supabaseProvidersCache.expiresAt > Date.now()) {
+      res.json({
+        configured: true,
+        providers: supabaseProvidersCache.providers,
+      });
+      return;
+    }
+
+    try {
+      const settingsUrl = `${supabaseUrl.replace(/\/+$/, '')}/auth/v1/settings`;
+      const resp = await fetch(settingsUrl, {
+        method: 'GET',
+        headers: { apikey: supabaseAnonKey },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) {
+        res.json({
+          configured: true,
+          providers: null,
+        });
+        return;
+      }
+      const settings = (await resp.json()) as {
+        external?: Record<string, boolean>;
+      };
+      const ext = settings.external || {};
+      const providers = {
+        google: Boolean(ext['google']),
+        microsoft: Boolean(ext['azure']),
+        meta: Boolean(ext['facebook']),
+        github: Boolean(ext['github']),
+      };
+      supabaseProvidersCache = {
+        expiresAt: Date.now() + 60_000,
+        providers,
+      };
+      res.json({ configured: true, providers });
+    } catch {
+      res.json({ configured: true, providers: null });
+    }
+  });
+
   app.post('/api/auth/supabase-exchange', async (req: AuthenticatedRequest, res: Response) => {
     if (!supabaseConfigured) {
       res.status(501).json({ error: 'Authentication service is currently unavailable.' });
@@ -979,13 +1035,6 @@ export function createApiApp(): express.Express {
     }
     const accessToken =
       typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
-    const providerHint =
-      req.body?.provider === 'google' ||
-      req.body?.provider === 'microsoft' ||
-      req.body?.provider === 'meta' ||
-      req.body?.provider === 'github'
-        ? req.body.provider
-        : 'email';
 
     if (!accessToken || accessToken.length > 4096) {
       res.status(400).json({ error: 'Missing Supabase access token.' });
@@ -996,7 +1045,7 @@ export function createApiApp(): express.Express {
       const supabase = createClient(supabaseUrl, supabaseAnonKey);
       const { data, error } = await supabase.auth.getUser(accessToken);
       if (error || !data.user || !data.user.email) {
-        res.status(401).json({ error: 'Could not verify Supabase session.' });
+        res.status(401).json({ error: 'Could not verify your sign-in session. Please try again.' });
         return;
       }
 
@@ -1005,6 +1054,21 @@ export function createApiApp(): express.Express {
         res.status(403).json({ error: 'Please verify your email address before signing in.' });
         return;
       }
+
+      const rawProvider =
+        typeof data.user.app_metadata?.provider === 'string'
+          ? data.user.app_metadata.provider
+          : '';
+      const verifiedProvider: AuthProvider =
+        rawProvider === 'google'
+          ? 'google'
+          : rawProvider === 'azure'
+            ? 'microsoft'
+            : rawProvider === 'facebook'
+              ? 'meta'
+              : rawProvider === 'github'
+                ? 'github'
+                : 'email';
 
       const email = data.user.email.toLowerCase();
       let row = db
@@ -1016,12 +1080,31 @@ export function createApiApp(): express.Express {
         const now = new Date().toISOString();
         const displayName = (
           (data.user.user_metadata?.full_name as string | undefined) ||
+          (data.user.user_metadata?.name as string | undefined) ||
           email.split('@')[0]
-        ).slice(0, 80);
+        )
+          .trim()
+          .slice(0, 80);
+        const avatarEmoji =
+          verifiedProvider === 'github'
+            ? '🧑‍💻'
+            : verifiedProvider === 'google'
+              ? '🛍️'
+              : verifiedProvider === 'microsoft'
+                ? '🧑‍💼'
+                : '🛍️';
         db.prepare(
           `INSERT INTO users (id, email, password_hash, display_name, avatar_emoji, provider, status, created_at)
-           VALUES (?, ?, ?, ?, '🛍️', ?, 'active', ?)`,
-        ).run(id, email, hashPassword(crypto.randomBytes(24).toString('hex')), displayName, providerHint, now);
+           VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`,
+        ).run(
+          id,
+          email,
+          hashPassword(crypto.randomBytes(24).toString('hex')),
+          displayName,
+          avatarEmoji,
+          verifiedProvider,
+          now,
+        );
         row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUserRow;
       }
 
@@ -1034,7 +1117,7 @@ export function createApiApp(): express.Express {
       setSessionCookie(req, res, token);
       res.json({ user: mapUser(row), token });
     } catch {
-      res.status(500).json({ error: 'Supabase verification failed.' });
+      res.status(500).json({ error: 'Sign-in verification failed. Please try again.' });
     }
   });
 

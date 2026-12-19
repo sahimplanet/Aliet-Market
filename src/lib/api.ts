@@ -19,7 +19,16 @@ const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
 
 export const supabaseClient =
-  supabaseUrl && supabaseAnonKey ? createClient(supabaseUrl, supabaseAnonKey) : null;
+  supabaseUrl && supabaseAnonKey
+    ? createClient(supabaseUrl, supabaseAnonKey, {
+        auth: {
+          flowType: 'implicit',
+          detectSessionInUrl: true,
+          persistSession: true,
+          autoRefreshToken: true,
+        },
+      })
+    : null;
 
 async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
@@ -95,25 +104,49 @@ export async function registerWithEmail(payload: {
   return data;
 }
 
+export async function fetchSupabaseProviderStatus(): Promise<{
+  configured: boolean;
+  providers: { google: boolean; microsoft: boolean; meta: boolean; github: boolean } | null;
+}> {
+  return apiRequest('/api/auth/supabase-providers');
+}
+
+export async function getSupabaseOAuthUrl(
+  provider: 'google' | 'microsoft' | 'meta' | 'github',
+): Promise<string | null> {
+  if (!supabaseClient) return null;
+
+  const supabaseProvider =
+    provider === 'microsoft'
+      ? 'azure'
+      : provider === 'meta'
+        ? 'facebook'
+        : provider === 'github'
+          ? 'github'
+          : 'google';
+
+  const { data, error } = await supabaseClient.auth.signInWithOAuth({
+    provider: supabaseProvider,
+    options: {
+      redirectTo: `${window.location.origin}/`,
+      skipBrowserRedirect: true,
+      ...(provider === 'microsoft' ? { scopes: 'email' } : {}),
+      ...(provider === 'google' ? { queryParams: { prompt: 'select_account' } } : {}),
+    },
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data.url || null;
+}
+
 export async function triggerOAuthProvider(
   provider: 'google' | 'microsoft' | 'meta' | 'github',
 ): Promise<void> {
-  if (supabaseClient) {
-    const supabaseProvider =
-      provider === 'microsoft'
-        ? 'azure'
-        : provider === 'meta'
-          ? 'facebook'
-          : provider === 'github'
-            ? 'github'
-            : 'google';
-    const { error } = await supabaseClient.auth.signInWithOAuth({
-      provider: supabaseProvider,
-      options: { redirectTo: window.location.origin },
-    });
-    if (error) {
-      throw new Error(error.message);
-    }
+  const url = await getSupabaseOAuthUrl(provider);
+  if (url) {
+    window.location.assign(url);
     return;
   }
 
